@@ -29,9 +29,9 @@ function readImageFile(file){return read(new Blob([file],{type:validateImageFile
   stream=c.captureStream(fps);rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:bitrate});
   rec.ondataavailable=e=>{if(!cancelled&&e.data.size)chunks.push(e.data)};
   rec.onerror=e=>finish(e.error||Error('Encoder failed'));
-  rec.onstop=()=>{
+  rec.onstop=async()=>{
    if(finished||cancelled)return;
-   try{const blob=new Blob(chunks,{type:rec.mimeType||type});if(!blob.size)throw Error('Encoder returned an empty video');dl(blob,(rec.mimeType||type).includes('mp4')?'memories_ultra.mp4':'memories_ultra.webm');progress(100,'Video encoded — download initiated');$('status').textContent='Video encoded successfully. Check your browser downloads.';finish();}
+   try{const blob=new Blob(chunks,{type:rec.mimeType||type});if(!blob.size)throw Error('Encoder returned an empty video');progress(99,'Checking browser playback');const playback=await verifyVideoPlayback(blob,c.width,c.height,total);if(finished||cancelled)return;dl(blob,(rec.mimeType||type).includes('mp4')?'memories_ultra.mp4':'memories_ultra.webm');progress(100,'Playback verified — download initiated');$('status').textContent='Video encoded and browser playback verified ('+playback.width+' × '+playback.height+'). Check your downloads.';finish();}
    catch(e){finish(e)}
   };
   draw(0);rec.start(1000);started=performance.now();
@@ -91,9 +91,9 @@ $('export').onclick=async()=>{
   }
   progress(n,'Finalizing H.264 samples');await encoder.flush();checkCancelled();
   if(!description||samples.length!==n||samples.some((x,i)=>x.timestamp!==Math.round(i*1e6/fps)))throw Error('Encoder dropped or reordered frames; no incomplete video saved.');
-  progress(n,'Validating MP4 structure');const blob=muxAVC(samples,description,w,h,fps),validation=await verifyMP4Structure(blob,n,fps);checkCancelled();
+  progress(n,'Validating MP4 structure');const blob=muxAVC(samples,description,w,h,fps),validation=await verifyMP4Structure(blob,n,fps);checkCancelled();progress(n,'Testing browser video playback');const playback=await verifyVideoPlayback(blob,w,h,n/fps);checkCancelled();
   dl(blob,'memories_precision.mp4');$('exportProgress').value=100;$('exportPercent').textContent='100%';$('exportStage').textContent='MP4 validated — download initiated';$('exportTime').textContent='Elapsed '+fmt((performance.now()-started)/1000);
-  $('status').textContent='Precision export complete: '+n+' frames at 60 FPS. MP4 structure validated ('+(validation.bytes/1024/1024).toFixed(1)+' MB).';
+  $('status').textContent='Precision export complete: '+n+' frames at 60 FPS. MP4 structure and browser playback validated ('+playback.width+' × '+playback.height+', '+(validation.bytes/1024/1024).toFixed(1)+' MB).';
  }catch(e){if(!cancelled){fallback=true;$('exportStage').textContent='Export failed';$('exportTime').textContent=e.message||String(e);$('status').textContent='Precision export failed: '+(e.message||e);}}
  finally{
   if(encoder&&encoder.state!=='closed'){try{encoder.close()}catch{}}
@@ -141,6 +141,23 @@ async function verifyMP4Structure(blob,expectedFrames,fps){
  if(u32(moovBytes,stss.payload+8)!==1)throw Error('MP4 validation failed: first video sample is not a key frame.');
  return {bytes:blob.size,frames:expectedFrames,fps,duration:mediaDuration/timescale,sampleBytes:mediaBytes};
 }
+
+async function verifyVideoPlayback(blob,expectedWidth,expectedHeight,expectedDuration){
+ const url=URL.createObjectURL(blob),video=document.createElement('video');video.muted=true;video.playsInline=true;video.preload='auto';video.src=url;
+ try{
+  await new Promise((resolve,reject)=>{
+   let settled=false;const timer=setTimeout(()=>finish(reject,Error('Playback validation timed out.')),15000);
+   function finish(fn,value){if(settled)return;settled=true;clearTimeout(timer);video.removeEventListener('loadeddata',loaded);video.removeEventListener('error',failed);fn(value);}
+   function loaded(){finish(resolve,true)}
+   function failed(){finish(reject,Error('Browser could not decode the exported video.'))}
+   video.addEventListener('loadeddata',loaded,{once:true});video.addEventListener('error',failed,{once:true});video.load();
+  });
+  if(video.readyState<2||video.videoWidth!==expectedWidth||video.videoHeight!==expectedHeight)throw Error('Playback validation failed: decoded frame dimensions do not match the export.');
+  if(Number.isFinite(expectedDuration)&&Math.abs(video.duration-expectedDuration)>Math.max(.5,2/60))throw Error('Playback validation failed: video duration does not match the expected timeline.');
+  return {width:video.videoWidth,height:video.videoHeight,duration:video.duration,readyState:video.readyState};
+ }finally{video.pause();video.removeAttribute('src');video.load();URL.revokeObjectURL(url);}
+}
+
 function exportMemoryEstimate(){
  const encoded=Math.ceil(selectedBitrate()/8*duration());
  const decodedImages=imgs.reduce((n,im)=>n+Math.max(0,im.naturalWidth||im.width)*Math.max(0,im.naturalHeight||im.height)*4,0)+(bi?Math.max(0,bi.naturalWidth||bi.width)*Math.max(0,bi.naturalHeight||bi.height)*4:0);
