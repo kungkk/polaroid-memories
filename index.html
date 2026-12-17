@@ -46,13 +46,17 @@ let bgSettings = initial.backgroundSettings?{fit:['cover','contain','stretch'].i
 let undoStack=[], redoStack=[], historyBusy=false;
 const HISTORY_LIMIT=20;
 function safeClone(value){return JSON.parse(JSON.stringify(value));}
+// History snapshots copy editable metadata but retain immutable image-data strings and decoded Image objects by reference.
+function captureHistoryState(){return {photos:P.map(p=>({...p})),images:imgs.slice(),background:B,backgroundImage:bi,backgroundSettings:{...bgSettings},hold:$('hold').value,fade:$('fade').value,resolution:c.width,quality:$('pmQuality')?.value||'ultra',selected};}
+function sameHistoryState(a,b){if(!a||!b||a.photos.length!==b.photos.length||a.background!==b.background||a.hold!==b.hold||a.fade!==b.fade||a.resolution!==b.resolution||a.quality!==b.quality||a.selected!==b.selected)return false;for(const k of ['fit','x','y','opacity','blur'])if(a.backgroundSettings[k]!==b.backgroundSettings[k])return false;return a.photos.every((p,i)=>{const q=b.photos[i];return p.src===q.src&&p.name===q.name&&p.x===q.x&&p.y===q.y&&p.w===q.w&&p.r===q.r&&p.frameRatio===q.frameRatio;});}
+function restoreHistoryState(s){P=s.photos.map(p=>({...p}));imgs=s.images.slice();B=s.background;bi=s.backgroundImage;bgSettings={...s.backgroundSettings};$('hold').value=s.hold;$('fade').value=s.fade;if($('pmQuality'))$('pmQuality').value=s.quality;if([1920,3840].includes(Number(s.resolution))){c.width=s.resolution;c.height=c.width*9/16;$('res').value=String(c.width);}selectPhoto(s.selected>=0&&s.selected<P.length?s.selected:-1);gallery();draw(-1);updateBackgroundControls();}
 function project(){
  return {version:PMV6_VERSION,photos:safeClone(P),background:B,backgroundSettings:{...bgSettings},hold:clamp(+$('hold').value||7,1,60),fade:clamp(+$('fade').value||1.5,.2,10),resolution:c.width,quality:$('pmQuality')?.value||'ultra'};
 }
 function historyPush(){
  if(historyBusy||playing||recording||replacing)return;
- const current=JSON.stringify(project());
- if(undoStack.length&&undoStack[undoStack.length-1]===current)return;
+ const current=captureHistoryState();
+ if(undoStack.length&&sameHistoryState(undoStack[undoStack.length-1],current))return;
  undoStack.push(current);if(undoStack.length>HISTORY_LIMIT)undoStack.shift();redoStack=[];updateHistoryButtons();
 }
 function updateHistoryButtons(){
@@ -82,8 +86,10 @@ async function applyProject(data){
  if([1920,3840].includes(Number(data.resolution))){c.width=Number(data.resolution);c.height=c.width*9/16;$('res').value=String(c.width);}
  gallery();selectPhoto(-1);draw(-1);updateBackgroundControls();
 }
-async function travelHistory(from,to){
- if(!from.length)return;const current=JSON.stringify(project());to.push(current);if(to.length>HISTORY_LIMIT)to.shift();const target=JSON.parse(from.pop());historyBusy=true;try{await applyProject(target);}catch(e){$('status').textContent='History restore failed: '+e.message;}finally{historyBusy=false;updateHistoryButtons();}
+function travelHistory(from,to){
+ if(historyBusy||playing||recording||replacing||!from.length)return;
+ const current=captureHistoryState();if(to.length>=HISTORY_LIMIT)to.shift();to.push(current);
+ const target=from.pop();historyBusy=true;try{restoreHistoryState(target);}catch(e){$('status').textContent='History restore failed: '+e.message;from.push(target);}finally{historyBusy=false;updateHistoryButtons();}
 }
 function undo(){travelHistory(undoStack,redoStack)}function redo(){travelHistory(redoStack,undoStack)}
 function updateBackgroundControls(){
@@ -104,27 +110,27 @@ function gallery(){
   const d=document.createElement('div'),im=document.createElement('img');im.src=p.src;im.alt=p.name||('Photo '+(i+1));d.append(im);
   const title=document.createElement('small');title.textContent=(i+1)+'. '+(p.name||'Untitled');d.append(title);
   for(const [key,label,min,max] of [['w','Size',8,60],['r','Angle',-30,30]]){
-   const l=document.createElement('label'),n=document.createElement('input');l.textContent=label;n.type='range';n.min=min;n.max=max;n.value=p[key];n.onpointerdown=historyPush;n.oninput=()=>{p[key]=+n.value;draw(-1)};l.append(n);d.append(l);
+   const l=document.createElement('label'),n=document.createElement('input');l.textContent=label;n.type='range';n.min=min;n.max=max;n.value=p[key];n.onpointerdown=historyPush;n.onfocus=historyPush;n.oninput=()=>{p[key]=+n.value;draw(-1)};l.append(n);d.append(l);
   }
   const actions=[['↑',()=>movePhoto(i,-1)],['↓',()=>movePhoto(i,1)],['Duplicate',()=>duplicatePhoto(i)],['Remove',()=>removePhoto(i)]];
   for(const [label,fn] of actions){const b=document.createElement('button');b.textContent=label;b.disabled=playing||recording||replacing||(label==='↑'&&i===0)||(label==='↓'&&i===P.length-1);b.onclick=fn;d.append(b)}
   el.append(d);
  });updateHistoryButtons();
 }
-function movePhoto(i,delta){if(playing||recording||replacing)return;const j=i+delta;if(j<0||j>=P.length)return;historyPush();[P[i],P[j]]=[P[j],P[i]];[imgs[i],imgs[j]]=[imgs[j],imgs[i]];gallery();draw(-1);}
-function duplicatePhoto(i){if(playing||recording||replacing||!P[i])return;historyPush();const p=safeClone(P[i]);p.name=(p.name||'Photo')+' — Copy';p.x=clamp(p.x+5,0,90);p.y=clamp(p.y+5,0,90);P.splice(i+1,0,p);imgs.splice(i+1,0,imgs[i]);gallery();selectPhoto(i+1);draw(-1);}
-function removePhoto(i){if(playing||recording||replacing)return;historyPush();P.splice(i,1);imgs.splice(i,1);selectPhoto(-1);gallery();draw(-1);}
+function movePhoto(i,delta){if(playing||recording||replacing)return;const j=i+delta;if(j<0||j>=P.length)return;historyPush();[P[i],P[j]]=[P[j],P[i]];[imgs[i],imgs[j]]=[imgs[j],imgs[i]];if(selected===i)selectPhoto(j);else if(selected===j)selectPhoto(i);gallery();draw(-1);}
+function duplicatePhoto(i){if(playing||recording||replacing||!P[i]||P.length>=300)return;historyPush();const p={...P[i],name:(P[i].name||'Photo')+' — Copy',x:clamp(P[i].x+5,0,90),y:clamp(P[i].y+5,0,90)};P.splice(i+1,0,p);imgs.splice(i+1,0,imgs[i]);gallery();selectPhoto(i+1);draw(-1);}
+function removePhoto(i){if(playing||recording||replacing)return;historyPush();P.splice(i,1);imgs.splice(i,1);if(selected===i)selectPhoto(P.length?Math.min(i,P.length-1):-1);else if(selected>i)selectPhoto(selected-1);gallery();draw(-1);}
 // Add controls without disturbing the original layout or offline operation.
 const toolbar=document.createElement('section');toolbar.id='pmv6tools';toolbar.innerHTML=`<style>#pmv6tools{margin:12px 0;padding:12px;background:#393735;border-radius:8px;display:grid;gap:10px}#pmv6tools .pmrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px}#pmv6tools fieldset{border:1px solid #777;border-radius:6px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}#pmv6tools label{display:inline-flex;gap:5px;align-items:center}#pmv6tools input[type=range]{width:100px}#pmv6tools button:disabled{opacity:.45}</style><div class="pmrow"><strong>Export quality</strong><label>H.264 bitrate <select id="pmQuality"><option value="standard">Standard</option><option value="high">High</option><option value="ultra" selected>Ultra</option></select></label><span>1080p: 15 / 25 / 35 Mbps · 4K: 45 / 75 / 100 Mbps</span></div><div class="pmrow"><strong>Editing history</strong><button id="pmUndo" disabled>Undo</button><button id="pmRedo" disabled>Redo</button><span>Up to 20 history steps</span></div><fieldset><legend>Background editor</legend><label>Fit <select id="bgFit"><option value="cover">Cover</option><option value="contain">Contain</option><option value="stretch">Stretch</option></select></label><label>Horizontal <input id="bgX" type="range" min="0" max="100" value="50"></label><label>Vertical <input id="bgY" type="range" min="0" max="100" value="50"></label><label>Opacity <input id="bgOpacity" type="range" min="0" max="100" value="100"></label><label>Blur <input id="bgBlur" type="range" min="0" max="30" value="0"></label><button id="bgReset">Reset background settings</button></fieldset><p>Background controls affect the uploaded background image only. Restore ivory removes the image background.</p>`;
  $('status').insertAdjacentElement('afterend',toolbar);
  if($('pmQuality'))$('pmQuality').value=['standard','high','ultra'].includes(initial.quality)?initial.quality:'ultra';
  $('pmUndo').onclick=undo;$('pmRedo').onclick=redo;
  for(const id of ['bgFit','bgX','bgY','bgOpacity','bgBlur']){
-  const el=$(id);el.onpointerdown=historyPush;el.onchange=()=>{bgSettings={fit:$('bgFit').value,x:+$('bgX').value,y:+$('bgY').value,opacity:+$('bgOpacity').value,blur:+$('bgBlur').value};draw(-1)};
+  const el=$(id);el.onpointerdown=historyPush;el.onfocus=historyPush;el.onchange=()=>{bgSettings={fit:$('bgFit').value,x:+$('bgX').value,y:+$('bgY').value,opacity:+$('bgOpacity').value,blur:+$('bgBlur').value};draw(-1)};
  }
  $('bgReset').onclick=()=>{historyPush();bgSettings={fit:'cover',x:50,y:50,opacity:100,blur:0};updateBackgroundControls();draw(-1)};
  updateBackgroundControls();
- for(const id of ['hold','fade','res','pmQuality'])$(id).addEventListener('pointerdown',historyPush);
+ for(const id of ['hold','fade','res','pmQuality']){const el=$(id);el.addEventListener('pointerdown',historyPush);el.addEventListener('focus',historyPush);}
  // One history checkpoint per pointer gesture or discrete edit.
  c.onpointerdown=e=>{
   if(playing||recording||replacing)return;const [x,y]=point(e);selectPhoto(-1);
@@ -140,6 +146,6 @@ const toolbar=document.createElement('section');toolbar.id='pmv6tools';toolbar.i
  $('load').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f||playing||recording||replacing)return;try{const data=JSON.parse(await f.text());const current=JSON.stringify(project());await applyProject(data);undoStack.push(current);if(undoStack.length>HISTORY_LIMIT)undoStack.shift();redoStack=[];updateHistoryButtons();$('status').textContent='Project loaded and validated. Legacy projects are migrated to v2 when saved.'}catch(err){$('status').textContent='Could not load project: '+err.message}};
  $('save').onclick=()=>dl(new Blob([JSON.stringify(project(),null,2)],{type:'application/json'}),'polaroid-memories-v6.json');
  $('stand').onclick=()=>{const html=document.documentElement.outerHTML.replace(/const initial=.*?;let P=/s,()=> 'const initial='+JSON.stringify(project()).replace(/</g,'\\u003c')+';let P=');dl(new Blob(['<!doctype html>'+html],{type:'text/html'}),'index.html')};
- window.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='z'){e.preventDefault();undo()}else if((e.ctrlKey||e.metaKey)&&(e.key.toLowerCase()==='y'||(e.shiftKey&&e.key.toLowerCase()==='z'))){e.preventDefault();redo()}});
+ window.addEventListener('keydown',e=>{const t=e.target,tag=t?.tagName?.toLowerCase(),type=t?.type?.toLowerCase();if(tag==='textarea'||(tag==='input'&&!['range','checkbox','radio'].includes(type))||t?.isContentEditable)return;if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='z'){e.preventDefault();undo()}else if((e.ctrlKey||e.metaKey)&&(e.key.toLowerCase()==='y'||(e.shiftKey&&e.key.toLowerCase()==='z'))){e.preventDefault();redo()}});
 
 refresh();</script></html>
