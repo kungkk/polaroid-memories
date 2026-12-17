@@ -102,20 +102,44 @@ $('export').onclick=async()=>{
  }
  if(fallback&&!cancelled&&confirm('Precision MP4 export failed. Try the real-time browser recorder instead?'))realtimeExport();
 };
-async function verifyMP4Structure(blob, expectedFrames, fps){
- if(!(blob instanceof Blob)||blob.size<1024)throw Error('MP4 validation failed: output is empty or unexpectedly small.');
+async function verifyMP4Structure(blob,expectedFrames,fps){
+ if(!(blob instanceof Blob)||!Number.isSafeInteger(expectedFrames)||expectedFrames<1||!Number.isFinite(fps)||fps<=0)throw Error('MP4 validation failed: invalid output or frame expectation.');
+ if(blob.size<256)throw Error('MP4 validation failed: output is too small.');
  const head=new Uint8Array(await blob.slice(0,64).arrayBuffer());
- const readType=(a,o)=>String.fromCharCode(a[o],a[o+1],a[o+2],a[o+3]);
- if(readType(head,4)!=='ftyp')throw Error('MP4 validation failed: missing ftyp signature.');
- const ftypSize=new DataView(head.buffer,head.byteOffset,head.byteLength).getUint32(0);
- if(ftypSize<16||ftypSize>blob.size-16)throw Error('MP4 validation failed: invalid ftyp box size.');
- const mdatOffset=ftypSize;
- if(readType(head,mdatOffset+4)!=='mdat')throw Error('MP4 validation failed: missing media-data box.');
- const tail=new Uint8Array(await blob.slice(Math.max(0,blob.size-1024*1024)).arrayBuffer());
- let hasMoov=false;for(let i=4;i<tail.length-4;i++){if(readType(tail,i)==='moov'){hasMoov=true;break;}}
- if(!hasMoov)throw Error('MP4 validation failed: movie metadata (moov) is missing.');
- if(!Number.isSafeInteger(expectedFrames)||expectedFrames<1||!Number.isFinite(fps)||fps<=0)throw Error('MP4 validation failed: invalid frame expectation.');
- return {bytes:blob.size,frames:expectedFrames,fps};
+ const u32=(a,o)=>{if(o<0||o+4>a.length)throw Error('MP4 validation failed: truncated box header.');return new DataView(a.buffer,a.byteOffset,a.byteLength).getUint32(o)};
+ const type=(a,o)=>{if(o<0||o+4>a.length)throw Error('MP4 validation failed: truncated box type.');return String.fromCharCode(a[o],a[o+1],a[o+2],a[o+3])};
+ const header=(a,o,limit)=>{if(o+8>limit||o+8>a.length)throw Error('MP4 validation failed: incomplete box header.');const size=u32(a,o),kind=type(a,o+4);if(size<8||o+size>limit)throw Error('MP4 validation failed: invalid '+kind+' box size.');return {type:kind,start:o,payload:o+8,end:o+size,size};};
+ const boxes=(a,from,to)=>{const out=[];let pos=from;while(pos<to){const b=header(a,pos,to);out.push(b);pos=b.end;}if(pos!==to)throw Error('MP4 validation failed: box boundary mismatch.');return out;};
+ const ftyp=header(head,0,blob.size);if(ftyp.type!=='ftyp'||ftyp.size<16)throw Error('MP4 validation failed: missing or invalid ftyp box.');
+ if(ftyp.end>head.length-8)throw Error('MP4 validation failed: ftyp header exceeds inspection window.');
+ const mdat=header(head,ftyp.end,blob.size);if(mdat.type!=='mdat'||mdat.size<8)throw Error('MP4 validation failed: missing or invalid mdat box.');
+ const moovOffset=mdat.end;if(moovOffset>=blob.size)throw Error('MP4 validation failed: movie metadata is missing.');
+ const moovBytes=new Uint8Array(await blob.slice(moovOffset).arrayBuffer());
+ const moov=header(moovBytes,0,moovBytes.length);if(moov.type!=='moov'||moov.end!==moovBytes.length)throw Error('MP4 validation failed: moov box is missing, truncated or not the final box.');
+ const children=(parent,names)=>{const found=boxes(moovBytes,parent.payload,parent.end);for(const name of names)if(!found.some(x=>x.type===name))throw Error('MP4 validation failed: missing '+name+' box.');return found;};
+ const top=children(moov,['mvhd','trak']),mvhd=top.find(x=>x.type==='mvhd'),trak=top.find(x=>x.type==='trak');
+ const track=children(trak,['tkhd','mdia']),tkhd=track.find(x=>x.type==='tkhd'),mdia=track.find(x=>x.type==='mdia');
+ const media=children(mdia,['mdhd','hdlr','minf']),mdhd=media.find(x=>x.type==='mdhd'),hdlr=media.find(x=>x.type==='hdlr'),minf=media.find(x=>x.type==='minf');
+ if(type(moovBytes,hdlr.payload+8)!=='vide')throw Error('MP4 validation failed: track is not a video track.');
+ const mediaInfo=children(minf,['vmhd','dinf','stbl']),stbl=mediaInfo.find(x=>x.type==='stbl');
+ const table=children(stbl,['stsd','stts','stsc','stsz','stco','stss']);
+ const stsd=table.find(x=>x.type==='stsd'),stts=table.find(x=>x.type==='stts'),stsc=table.find(x=>x.type==='stsc'),stsz=table.find(x=>x.type==='stsz'),stco=table.find(x=>x.type==='stco'),stss=table.find(x=>x.type==='stss');
+ const timescale=u32(moovBytes,mdhd.payload+12),mediaDuration=u32(moovBytes,mdhd.payload+16),movieTimescale=u32(moovBytes,mvhd.payload+12),movieDuration=u32(moovBytes,mvhd.payload+16),trackDuration=u32(moovBytes,tkhd.payload+20);
+ const expectedDelta=60000/fps,expectedDuration=expectedFrames*expectedDelta;
+ if(!Number.isInteger(expectedDelta)||timescale!==60000||movieTimescale!==60000||mediaDuration!==expectedDuration||movieDuration!==expectedDuration||trackDuration!==expectedDuration)throw Error('MP4 validation failed: track duration or timescale is inconsistent.');
+ if(u32(moovBytes,stsd.payload+4)!==1)throw Error('MP4 validation failed: expected exactly one sample description.');
+ const sampleEntry=header(moovBytes,stsd.payload+8,stsd.end);if(sampleEntry.type!=='avc1'||sampleEntry.size<86)throw Error('MP4 validation failed: H.264 visual sample entry is missing.');
+ const avcChildren=boxes(moovBytes,sampleEntry.payload+78,sampleEntry.end),avcC=avcChildren.find(x=>x.type==='avcC');if(!avcC||avcC.size<10)throw Error('MP4 validation failed: AVC decoder configuration is missing.');
+ if(u32(moovBytes,stts.payload+4)!==1||u32(moovBytes,stts.payload+8)!==expectedFrames||u32(moovBytes,stts.payload+12)!==expectedDelta)throw Error('MP4 validation failed: sample timing table is inconsistent.');
+ if(u32(moovBytes,stsc.payload+4)!==1||u32(moovBytes,stsc.payload+8)!==1||u32(moovBytes,stsc.payload+12)!==expectedFrames||u32(moovBytes,stsc.payload+16)!==1)throw Error('MP4 validation failed: sample-to-chunk table is inconsistent.');
+ const constantSampleSize=u32(moovBytes,stsz.payload+4),sampleCount=u32(moovBytes,stsz.payload+8);if(constantSampleSize!==0||sampleCount!==expectedFrames||stsz.payload+12+sampleCount*4!==stsz.end)throw Error('MP4 validation failed: sample-size table is inconsistent.');
+ let mediaBytes=0;for(let i=0;i<sampleCount;i++){const size=u32(moovBytes,stsz.payload+12+i*4);if(size<1)throw Error('MP4 validation failed: empty encoded sample.');mediaBytes+=size;}
+ if(mediaBytes!==mdat.size-8)throw Error('MP4 validation failed: sample sizes do not match media-data length.');
+ if(u32(moovBytes,stco.payload+4)!==1||u32(moovBytes,stco.payload+8)!==ftyp.size+8)throw Error('MP4 validation failed: media chunk offset is invalid.');
+ const syncCount=u32(moovBytes,stss.payload+4);if(syncCount<1||stss.payload+8+syncCount*4!==stss.end)throw Error('MP4 validation failed: sync-sample table is invalid.');
+ let previous=0;for(let i=0;i<syncCount;i++){const sample=u32(moovBytes,stss.payload+8+i*4);if(sample<=previous||sample>expectedFrames)throw Error('MP4 validation failed: sync-sample index is invalid.');previous=sample;}
+ if(u32(moovBytes,stss.payload+8)!==1)throw Error('MP4 validation failed: first video sample is not a key frame.');
+ return {bytes:blob.size,frames:expectedFrames,fps,duration:mediaDuration/timescale,sampleBytes:mediaBytes};
 }
 function exportMemoryEstimate(){
  const encoded=Math.ceil(selectedBitrate()/8*duration());
