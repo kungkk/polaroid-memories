@@ -113,8 +113,8 @@ $('export').onclick=async()=>{
  }
  if(fallback&&!cancelled&&confirm('Precision MP4 export failed. Try the real-time browser recorder instead?'))realtimeExport();
 };
-async // EXPORT VALIDATION — inspect MP4 container/sample tables and verify browser decoding.
-function verifyMP4Structure(blob,expectedFrames,fps){
+// EXPORT VALIDATION — inspect MP4 container/sample tables and verify browser decoding.
+async function verifyMP4Structure(blob,expectedFrames,fps){
  if(!(blob instanceof Blob)||!Number.isSafeInteger(expectedFrames)||expectedFrames<1||!Number.isFinite(fps)||fps<=0)throw Error('MP4 validation failed: invalid output or frame expectation.');
  if(blob.size<256)throw Error('MP4 validation failed: output is too small.');
  const head=new Uint8Array(await blob.slice(0,64).arrayBuffer());
